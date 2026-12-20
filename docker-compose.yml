@@ -1,0 +1,228 @@
+name: kron-explorer
+
+x-logging-default: &logging-default
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  redis-db:
+    image: redis:7-alpine
+    container_name: kron-explorer-redis
+    restart: unless-stopped
+    mem_limit: 320m
+    logging: *logging-default
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    networks:
+      - kron_explorer_net
+
+  db:
+    image: postgres:17
+    container_name: kron-explorer-db
+    user: "2000:2000"
+    restart: unless-stopped
+    shm_size: 1792m
+    mem_limit: 4g
+    logging: *logging-default
+    command:
+      - postgres
+      - -c
+      - max_connections=150
+      - -c
+      - shared_buffers=1536MB
+      - -c
+      - effective_cache_size=4GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - wal_compression=on
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - client_connection_check_interval=60000
+    environment:
+      POSTGRES_DB: blockscout
+      POSTGRES_USER: blockscout
+      POSTGRES_PASSWORD: ${DB_PASS:?DB_PASS is required}
+    volumes:
+      - /data/blockscout/postgres:/var/lib/postgresql/data
+    networks:
+      - kron_explorer_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U blockscout -d blockscout"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  stats-db:
+    image: postgres:17
+    container_name: kron-explorer-stats-db
+    user: "2000:2000"
+    restart: unless-stopped
+    shm_size: 256m
+    mem_limit: 512m
+    logging: *logging-default
+    command:
+      - postgres
+      - -c
+      - max_connections=60
+      - -c
+      - shared_buffers=128MB
+    environment:
+      POSTGRES_DB: stats
+      POSTGRES_USER: stats
+      POSTGRES_PASSWORD: ${STATS_DB_PASS:?STATS_DB_PASS is required}
+    volumes:
+      - /data/blockscout/stats-postgres:/var/lib/postgresql/data
+    networks:
+      - kron_explorer_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stats -d stats"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  smart-contract-verifier:
+    image: ghcr.io/blockscout/smart-contract-verifier:${SC_VERIFIER_TAG:-v1.12.0}
+    platform: linux/amd64
+    container_name: kron-explorer-sc-verifier
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *logging-default
+    env_file:
+      - ./envs/sc-verifier.env
+    networks:
+      - kron_explorer_net
+
+  sig-provider:
+    image: ghcr.io/blockscout/sig-provider:${SIG_PROVIDER_TAG:-v1.1.4}
+    platform: linux/amd64
+    container_name: kron-explorer-sig-provider
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: *logging-default
+    networks:
+      - kron_explorer_net
+
+  backend:
+    image: ghcr.io/blockscout/blockscout:${BLOCKSCOUT_TAG:-9.0.2}
+    platform: linux/amd64
+    container_name: kron-explorer-backend
+    restart: unless-stopped
+    stop_grace_period: 2m
+    mem_limit: 3500m
+    logging: *logging-default
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-db:
+        condition: service_started
+      smart-contract-verifier:
+        condition: service_started
+      sig-provider:
+        condition: service_started
+    command: sh -c "bin/blockscout eval \"Elixir.Explorer.ReleaseTasks.create_and_migrate()\" && bin/blockscout start"
+    env_file:
+      - ./envs/backend.env
+    environment:
+      DATABASE_URL: postgresql://blockscout:${DB_PASS}@db:5432/blockscout
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE is required}
+      BLOCKSCOUT_HOST: ${PUBLIC_HOST:?PUBLIC_HOST is required}
+      BLOCKSCOUT_PROTOCOL: ${PUBLIC_PROTOCOL:-http}
+    volumes:
+      - /data/blockscout/logs:/app/logs
+      - backend-dets:/app/dets
+    networks:
+      - kron_explorer_net
+      - kron_service_net
+
+  stats:
+    image: ghcr.io/blockscout/stats:${STATS_TAG:-v2.20.1}
+    platform: linux/amd64
+    container_name: kron-explorer-stats
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *logging-default
+    depends_on:
+      stats-db:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    env_file:
+      - ./envs/stats.env
+    environment:
+      STATS__DB_URL: postgres://stats:${STATS_DB_PASS}@stats-db:5432/stats
+      STATS__BLOCKSCOUT_DB_URL: postgresql://blockscout:${DB_PASS}@db:5432/blockscout
+    networks:
+      - kron_explorer_net
+
+  frontend:
+    image: ghcr.io/blockscout/frontend:${FRONTEND_TAG:-v2.3.5}
+    platform: linux/amd64
+    container_name: kron-explorer-frontend
+    restart: unless-stopped
+    mem_limit: 1g
+    logging: *logging-default
+    depends_on:
+      - backend
+    environment:
+      NEXT_PUBLIC_APP_PROTOCOL: ${PUBLIC_PROTOCOL:-http}
+      NEXT_PUBLIC_APP_HOST: ${PUBLIC_HOST:?PUBLIC_HOST is required}
+      NEXT_PUBLIC_API_PROTOCOL: ${PUBLIC_PROTOCOL:-http}
+      NEXT_PUBLIC_API_HOST: ${PUBLIC_HOST:?PUBLIC_HOST is required}
+      NEXT_PUBLIC_API_WEBSOCKET_PROTOCOL: ${PUBLIC_WS_PROTOCOL:-ws}
+      NEXT_PUBLIC_STATS_API_HOST: ${PUBLIC_PROTOCOL:-http}://${PUBLIC_HOST:?PUBLIC_HOST is required}
+      NEXT_PUBLIC_STATS_API_BASE_PATH: /stats-api
+      NEXT_PUBLIC_NETWORK_NAME: KRON
+      NEXT_PUBLIC_NETWORK_SHORT_NAME: KRON
+      NEXT_PUBLIC_NETWORK_ID: "89600"
+      NEXT_PUBLIC_NETWORK_RPC_URL: ${PUBLIC_RPC_URL:?PUBLIC_RPC_URL is required}
+      NEXT_PUBLIC_NETWORK_CURRENCY_NAME: KRON
+      NEXT_PUBLIC_NETWORK_CURRENCY_SYMBOL: KRON
+      NEXT_PUBLIC_NETWORK_CURRENCY_DECIMALS: "18"
+      NEXT_PUBLIC_NETWORK_VERIFICATION_TYPE: validation
+      NEXT_PUBLIC_IS_TESTNET: "false"
+      NEXT_PUBLIC_COLOR_THEME_DEFAULT: dark
+      NEXT_PUBLIC_NETWORK_LOGO: ${PUBLIC_PROTOCOL:-http}://${PUBLIC_HOST}/brand/kron-logo-light.svg
+      NEXT_PUBLIC_NETWORK_LOGO_DARK: ${PUBLIC_PROTOCOL:-http}://${PUBLIC_HOST}/brand/kron-logo-dark.svg
+      NEXT_PUBLIC_NETWORK_ICON: ${PUBLIC_PROTOCOL:-http}://${PUBLIC_HOST}/brand/kron-icon.png
+      NEXT_PUBLIC_NETWORK_ICON_DARK: ${PUBLIC_PROTOCOL:-http}://${PUBLIC_HOST}/brand/kron-icon.png
+      NEXT_PUBLIC_FOOTER_LINKS: ${PUBLIC_PROTOCOL:-http}://${PUBLIC_HOST}/brand/footer-links.json
+      NEXT_PUBLIC_HOMEPAGE_CHARTS: "['daily_txs']"
+      NEXT_PUBLIC_HOMEPAGE_HERO_BANNER_CONFIG: "{'background':['linear-gradient(135deg, #1a1814 0%, #0e0d0b 55%, #2a1d08 100%)'],'text_color':['#f5efe0'],'border':['1px solid rgba(246, 182, 35, 0.32)'],'button':{'_default':{'background':['#f6b623'],'text_color':['#090807']},'_hover':{'background':['#fbdc60'],'text_color':['#090807']}},'search':{'border_width':['1px','1px'],'border_color':{'_empty':['rgba(246, 182, 35, 0.28)'],'_hover':['#f6b623'],'_focus':['#fbdc60']}}}"
+    networks:
+      - kron_explorer_net
+
+  explorer-proxy:
+    image: nginx:1.27-alpine
+    container_name: kron-explorer-proxy
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *logging-default
+    depends_on:
+      - backend
+      - frontend
+      - stats
+    ports:
+      - "127.0.0.1:18080:80"
+    volumes:
+      - ./proxy/explorer.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./brand:/etc/nginx/brand:ro
+    networks:
+      - kron_explorer_net
+
+networks:
+  kron_explorer_net:
+    name: kron_explorer_net
+    driver: bridge
+  kron_service_net:
+    name: kron_service_net
+    external: true
+
+volumes:
+  backend-dets:
